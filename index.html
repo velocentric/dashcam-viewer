@@ -356,6 +356,7 @@
       <div class="gps-hud" style="top:10px; left:10px; right:auto; bottom:auto; flex-direction:column; align-items:flex-start; gap:3px; text-align:left;">
         <div style="font-weight:700; color:#000000; border-bottom:1px solid rgba(0,0,0,0.25); padding-bottom:3px; margin-bottom:2px; width:100%;">GPS Map (North-Up)</div>
         <div>Speed: <strong id="hud-speed">0.0 MPH</strong></div>
+        <div>Speed Limit: <strong id="hud-speed-limit">--</strong></div>
         <div>Heading: <strong id="hud-heading">0° N</strong></div>
         <div>Time: <strong id="hud-time">--</strong></div>
         <div>Coords: <strong id="hud-coords">-- , --</strong></div>
@@ -795,6 +796,8 @@
             map.fitBounds(routePolyline.getBounds(), { padding: [25, 25], maxZoom: 16 });
             state.mapHasAutoZoomed = true;
           }
+          fetchRouteSpeedLimits(state.gpsPoints).then(() => updateGpsAtTime(videoFront.currentTime || 0));
+
           updateGpsAtTime(0);
         } else {
           hudSpeed.textContent = "No GPS"; hudHeading.textContent = "--"; hudCoords.textContent = "No embedded telemetry";
@@ -811,6 +814,121 @@
     function pauseBoth() { videoFront.pause(); videoRear.pause(); }
 
     let pendingSeekTarget = null;
+
+    const hudSpeedLimit = document.getElementById("hud-speed-limit");
+    const arcgisRoadCache = new Map();
+    let lastLookupLat = null;
+    let lastLookupLon = null;
+    let lastLookupResult = null;
+    let lookupInFlight = false;
+
+    function inferMphFromStreetName(street) {
+      if (!street) return null;
+      const s = street.toUpperCase();
+      if (/\b(I-\d+|INTERSTATE|FWY|FREEWAY|EXPY|EXPRESSWAY|TPKE|TURNPIKE)\b/.test(s)) return 65;
+      if (/\b(US-\d+|GA-\d+|SR-\d+|HWY|HIGHWAY)\b/.test(s)) return 55;
+      if (/\b(PKWY|PARKWAY|BLVD|BOULEVARD)\b/.test(s)) return 45;
+      if (/\b(RD|ROAD|AVE|AVENUE|ST|STREET|PIKE)\b/.test(s)) return 35;
+      if (/\b(DR|DRIVE|LN|LANE|WAY|CT|COURT|CIR|CIRCLE|PL|PLACE|TER|TERRACE|TRL|TRAIL)\b/.test(s)) return 25;
+      return 35;
+    }
+
+    async function fetchRouteSpeedLimits(pts) {
+      lastLookupLat = null;
+      lastLookupLon = null;
+      lastLookupResult = null;
+      if (hudSpeedLimit) hudSpeedLimit.textContent = "Locating road...";
+      if (pts && pts.length > 0) {
+        const res = await queryArcgisRoadAt(pts[0].lat, pts[0].lon);
+        if (res && hudSpeedLimit) {
+          hudSpeedLimit.textContent = `~${res.mph} MPH (${res.roadName})`;
+        }
+      } else if (hudSpeedLimit) {
+        hudSpeedLimit.textContent = "--";
+      }
+    }
+
+    async function queryArcgisRoadAt(lat, lon) {
+      const key = `${lat.toFixed(4)},${lon.toFixed(4)}`;
+      if (arcgisRoadCache.has(key)) {
+        lastLookupResult = arcgisRoadCache.get(key);
+        return lastLookupResult;
+      }
+      if (lookupInFlight) return lastLookupResult;
+      lookupInFlight = true;
+      let lastErr = "";
+
+      try {
+        // 1. Try keyless BigDataCloud client reverse-geocoder
+        try {
+          const res = await fetch(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat.toFixed(6)}&longitude=${lon.toFixed(6)}&localityLanguage=en`);
+          if (res.ok) {
+            const data = await res.json();
+            const street = data.street || data.locality || data.principalSubdivision || "";
+            if (street) {
+              const result = { mph: inferMphFromStreetName(street), roadName: street, isEstimated: true };
+              arcgisRoadCache.set(key, result);
+              lastLookupResult = result;
+              lastLookupLat = lat;
+              lastLookupLon = lon;
+              return result;
+            }
+          } else {
+            lastErr = "BDC " + res.status;
+          }
+        } catch (e1) {
+          lastErr = "BDC blocked";
+        }
+
+        // 2. Fallback to OpenStreetMap Nominatim reverse-geocoder
+        try {
+          const res2 = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat.toFixed(6)}&lon=${lon.toFixed(6)}&zoom=17`);
+          if (res2.ok) {
+            const data2 = await res2.json();
+            const addr = data2.address || {};
+            const street = addr.road || addr.highway || addr.neighbourhood || "";
+            if (street) {
+              const result = { mph: inferMphFromStreetName(street), roadName: street, isEstimated: true };
+              arcgisRoadCache.set(key, result);
+              lastLookupResult = result;
+              lastLookupLat = lat;
+              lastLookupLon = lon;
+              return result;
+            }
+          } else {
+            lastErr = "NOM " + res2.status;
+          }
+        } catch (e2) {
+          lastErr = "Blocked by network";
+        }
+
+        if (hudSpeedLimit && !lastLookupResult) {
+          hudSpeedLimit.textContent = lastErr ? `Unavailable (${lastErr})` : "--";
+        }
+        return lastLookupResult;
+      } finally {
+        lookupInFlight = false;
+      }
+    }
+
+    function lookupSpeedLimitAt(lat, lon) {
+      const key = `${lat.toFixed(4)},${lon.toFixed(4)}`;
+      if (arcgisRoadCache.has(key)) {
+        lastLookupResult = arcgisRoadCache.get(key);
+        return lastLookupResult;
+      }
+      const movedFar = (lastLookupLat === null) ||
+        (Math.abs(lat - lastLookupLat) > 0.0006 || Math.abs(lon - lastLookupLon) > 0.0006);
+      if (movedFar && !lookupInFlight) {
+        queryArcgisRoadAt(lat, lon).then((res) => {
+          if (res && hudSpeedLimit) {
+            hudSpeedLimit.textContent = `~${res.mph} MPH (${res.roadName})`;
+          }
+        });
+      }
+      return lastLookupResult;
+    }
+
     function updateGpsAtTime(t) {
       const pts = state.gpsPoints;
       if (!pts.length) return;
