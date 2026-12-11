@@ -308,7 +308,7 @@
       <input type="file" id="webkit-dir-input" webkitdirectory directory multiple style="display:none;" />
       <input type="text" id="dir-input" value="" placeholder="No folder selected..." readonly style="cursor:pointer;" title="Click to select your dashcam videos folder" />
       <button id="btn-select-folder" title="Choose your dashcam videos folder (e.g., cardv)">📂 Select Videos Folder...</button>
-      <button id="btn-exit" style="background:#dc2626; color:#fff;" title="Clear loaded files and close viewer">Exit</button>
+      <button id="btn-exit" style="background:#dc2626; color:#fff;" title="Release SD card file handles and clear session">Release SD / Exit</button>
     </div>
   </header>
   <section class="filter-bar">
@@ -1444,12 +1444,18 @@
     document.getElementById("btn-select-folder").addEventListener("click", () => webkitDirInput.click());
 
     document.getElementById("btn-exit").addEventListener("click", () => {
-      if (!window.confirm("Clear loaded dashcam files from memory and close viewer?")) return;
+      if (!window.confirm("Clear loaded dashcam files from browser memory and release SD card handles?")) return;
       pauseBoth();
-      if (frontBlobUrl) URL.revokeObjectURL(frontBlobUrl);
-      if (rearBlobUrl) URL.revokeObjectURL(rearBlobUrl);
-      document.body.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100vh;background:#0f172a;color:#e2e8f0;font-family:sans-serif;font-size:1.1rem;">Viewer session closed and local file handles released. You may close this tab or eject your SD card.</div>';
-      setTimeout(() => { window.close(); }, 300);
+      if (typeof clearPreloadedBuffers === "function") clearPreloadedBuffers();
+      videoFront.removeAttribute("src"); videoFront.load();
+      videoRear.removeAttribute("src"); videoRear.load();
+      if (frontBlobUrl) { URL.revokeObjectURL(frontBlobUrl); frontBlobUrl = null; }
+      if (rearBlobUrl) { URL.revokeObjectURL(rearBlobUrl); rearBlobUrl = null; }
+      if (typeof gpsCache !== "undefined") gpsCache.clear();
+      if (typeof thumbCache !== "undefined") thumbCache.clear();
+      state.allClips = [];
+      state.filteredClips = [];
+      document.body.innerHTML = '<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;height:100vh;background:#0f172a;color:#e2e8f0;font-family:sans-serif;text-align:center;padding:24px;"><div style="font-size:1.25rem;font-weight:600;color:#4ade80;">✓ Session Cleared &amp; SD Card File Handles Released</div><div style="color:#94a3b8;max-width:460px;">It is now safe to close this browser tab or eject your SD card.</div><button onclick="location.reload()" style="margin-top:8px;padding:8px 18px;background:#0284c7;color:#fff;border:none;border-radius:6px;font-size:0.95rem;cursor:pointer;">Start New Session</button></div>';
     });
 
     startInput.addEventListener("change", applyFilter);
