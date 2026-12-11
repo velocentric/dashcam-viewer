@@ -354,10 +354,10 @@
       <div id="gps-map"></div>
       <div class="gps-hud" style="top:10px; left:10px; right:auto; bottom:auto; flex-direction:column; align-items:flex-start; gap:3px; text-align:left;">
         <div style="font-weight:700; color:#000000; border-bottom:1px solid rgba(0,0,0,0.25); padding-bottom:3px; margin-bottom:2px; width:100%;">GPS Map (North-Up)</div>
+        <div>Time: <strong id="hud-time">--</strong></div>
         <div>Speed: <strong id="hud-speed">0.0 MPH</strong></div>
         <div>Speed Limit: <strong id="hud-speed-limit">--</strong></div>
         <div>Heading: <strong id="hud-heading">0° N</strong></div>
-        <div>Time: <strong id="hud-time">--</strong></div>
         <div>Coords: <strong id="hud-coords">-- , --</strong></div>
       </div>
   </main>
@@ -486,7 +486,30 @@
       });
     }
 
-    let carMarker = L.marker([33.749, -84.388], { icon: buildCarIcon(0) }).addTo(map);
+    let carMarker = L.marker([33.749, -84.388], { icon: buildCarIcon(0) });
+    const gpsMapEl = document.getElementById("gps-map");
+    const gpsWaitBadge = document.createElement("div");
+    gpsWaitBadge.id = "gps-wait-badge";
+    gpsWaitBadge.style.cssText = "position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#94a3b8;font-size:0.95rem;font-weight:600;pointer-events:none;z-index:5;";
+    gpsWaitBadge.textContent = "No GPS signal yet";
+    if (gpsMapEl && gpsMapEl.parentElement) {
+      gpsMapEl.style.opacity = "0";
+      gpsMapEl.style.transition = "opacity 0.2s ease";
+      gpsMapEl.parentElement.appendChild(gpsWaitBadge);
+    }
+
+    function setMapVisible(visible, waitText = "No GPS signal yet") {
+      if (gpsMapEl) gpsMapEl.style.opacity = visible ? "1" : "0";
+      if (gpsWaitBadge) {
+        gpsWaitBadge.style.display = visible ? "none" : "flex";
+        gpsWaitBadge.textContent = waitText;
+      }
+      if (visible) {
+        if (!map.hasLayer(carMarker)) carMarker.addTo(map);
+      } else {
+        if (map.hasLayer(carMarker)) map.removeLayer(carMarker);
+      }
+    }
 
     function setStatus(msg, isError = false) {
       statusMsg.textContent = msg;
@@ -884,6 +907,7 @@
 
       state.gpsPoints = [];
       routePolyline.setLatLngs([]);
+      setMapVisible(false, "Waiting for GPS data...");
 
       const pts = await getCachedGpsPoints(clip);
       state.gpsPoints = pts;
@@ -897,7 +921,9 @@
         fetchRouteSpeedLimits(state.gpsPoints).then(() => updateGpsAtTime(videoFront.currentTime || 0));
         updateGpsAtTime(0);
       } else {
+        setMapVisible(false, "No embedded GPS telemetry");
         hudSpeed.textContent = "No GPS"; hudHeading.textContent = "--"; hudCoords.textContent = "No embedded telemetry";
+        if (hudSpeedLimit) hudSpeedLimit.textContent = "--";
       }
 
       if (autoplay) playBoth();
@@ -923,9 +949,10 @@
     let lastLookupLon = null;
     let lastLookupResult = null;
     let lookupInFlight = false;
+    let lastLookupStatus = "Locating road...";
 
     function inferMphFromStreetName(street) {
-      if (!street) return null;
+      if (!street) return 35;
       const s = street.toUpperCase();
       if (/\b(I-\d+|INTERSTATE|FWY|FREEWAY|EXPY|EXPRESSWAY|TPKE|TURNPIKE)\b/.test(s)) return 65;
       if (/\b(US-\d+|GA-\d+|SR-\d+|HWY|HIGHWAY)\b/.test(s)) return 55;
@@ -935,18 +962,26 @@
       return 35;
     }
 
+    function isSchoolZoneContext(rawText, clipEpochSec) {
+      if (!rawText) return false;
+      const hasSchoolWord = /\b(SCHOOL|ELEMENTARY|MIDDLE|HIGH|ACADEMY|MONTESSORI|CAMPUS|PREP)\b/i.test(rawText);
+      if (!hasSchoolWord) return false;
+      if (!isFinite(clipEpochSec)) return true;
+      const d = new Date(clipEpochSec * 1000);
+      const day = d.getDay();
+      if (day === 0 || day === 6) return false;
+      const mins = d.getHours() * 60 + d.getMinutes();
+      return (mins >= 7 * 60 && mins <= 9 * 60) || (mins >= 14 * 60 && mins <= 16 * 60 + 30);
+    }
+
     async function fetchRouteSpeedLimits(pts) {
       lastLookupLat = null;
       lastLookupLon = null;
       lastLookupResult = null;
-      if (hudSpeedLimit) hudSpeedLimit.textContent = "Locating road...";
+      lastLookupStatus = "Locating road...";
       if (pts && pts.length > 0) {
-        const res = await queryArcgisRoadAt(pts[0].lat, pts[0].lon);
-        if (res && hudSpeedLimit) {
-          hudSpeedLimit.textContent = `~${res.mph} MPH (${res.roadName})`;
-        }
-      } else if (hudSpeedLimit) {
-        hudSpeedLimit.textContent = "--";
+        await queryArcgisRoadAt(pts[0].lat, pts[0].lon);
+        updateGpsAtTime(videoFront.currentTime || 0);
       }
     }
 
@@ -958,55 +993,50 @@
       }
       if (lookupInFlight) return lastLookupResult;
       lookupInFlight = true;
-      let lastErr = "";
 
       try {
-        // 1. Try keyless BigDataCloud client reverse-geocoder
+        // 1. Primary: BigDataCloud client reverse-geocoder
         try {
-          const res = await fetch(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat.toFixed(6)}&longitude=${lon.toFixed(6)}&localityLanguage=en`);
-          if (res.ok) {
-            const data = await res.json();
-            const street = data.street || data.locality || data.principalSubdivision || "";
+          const u1 = `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat.toFixed(6)}&longitude=${lon.toFixed(6)}&localityLanguage=en`;
+          const res1 = await fetch(u1);
+          if (res1.ok) {
+            const d1 = await res1.json();
+            const street = d1.street || d1.locality || d1.principalSubdivision || "";
             if (street) {
-              const result = { mph: inferMphFromStreetName(street), roadName: street, isEstimated: true };
+              const fullContext = [d1.street, d1.locality, d1.city, JSON.stringify(d1.localityInfo || {})].filter(Boolean).join(" ");
+              const result = { mph: inferMphFromStreetName(street), roadName: street, rawContext: fullContext, isEstimated: true };
               arcgisRoadCache.set(key, result);
               lastLookupResult = result;
               lastLookupLat = lat;
               lastLookupLon = lon;
+              lastLookupStatus = "";
               return result;
             }
-          } else {
-            lastErr = "BDC " + res.status;
           }
-        } catch (e1) {
-          lastErr = "BDC blocked";
-        }
+        } catch (_) {}
 
-        // 2. Fallback to OpenStreetMap Nominatim reverse-geocoder
+        // 2. Fallback: OpenStreetMap Nominatim reverse-geocoder
         try {
-          const res2 = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat.toFixed(6)}&lon=${lon.toFixed(6)}&zoom=17`);
+          const u2 = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat.toFixed(6)}&lon=${lon.toFixed(6)}&zoom=17`;
+          const res2 = await fetch(u2);
           if (res2.ok) {
-            const data2 = await res2.json();
-            const addr = data2.address || {};
+            const d2 = await res2.json();
+            const addr = d2.address || {};
             const street = addr.road || addr.highway || addr.neighbourhood || "";
             if (street) {
-              const result = { mph: inferMphFromStreetName(street), roadName: street, isEstimated: true };
+              const fullContext = [street, addr.amenity, addr.school, d2.display_name || ""].filter(Boolean).join(" ");
+              const result = { mph: inferMphFromStreetName(street), roadName: street, rawContext: fullContext, isEstimated: true };
               arcgisRoadCache.set(key, result);
               lastLookupResult = result;
               lastLookupLat = lat;
               lastLookupLon = lon;
+              lastLookupStatus = "";
               return result;
             }
-          } else {
-            lastErr = "NOM " + res2.status;
           }
-        } catch (e2) {
-          lastErr = "Blocked by network";
-        }
+        } catch (_) {}
 
-        if (hudSpeedLimit && !lastLookupResult) {
-          hudSpeedLimit.textContent = lastErr ? `Unavailable (${lastErr})` : "--";
-        }
+        lastLookupStatus = "Road unavailable";
         return lastLookupResult;
       } finally {
         lookupInFlight = false;
@@ -1020,12 +1050,10 @@
         return lastLookupResult;
       }
       const movedFar = (lastLookupLat === null) ||
-        (Math.abs(lat - lastLookupLat) > 0.0006 || Math.abs(lon - lastLookupLon) > 0.0006);
+        (Math.abs(lat - lastLookupLat) > 0.0005 || Math.abs(lon - lastLookupLon) > 0.0005);
       if (movedFar && !lookupInFlight) {
-        queryArcgisRoadAt(lat, lon).then((res) => {
-          if (res && hudSpeedLimit) {
-            hudSpeedLimit.textContent = `~${res.mph} MPH (${res.roadName})`;
-          }
+        queryArcgisRoadAt(lat, lon).then(() => {
+          updateGpsAtTime(videoFront.currentTime || 0);
         });
       }
       return lastLookupResult;
@@ -1033,7 +1061,21 @@
 
     function updateGpsAtTime(t) {
       const pts = state.gpsPoints;
-      if (!pts.length) return;
+      if (!pts.length) {
+        setMapVisible(false, "No embedded GPS telemetry");
+        return;
+      }
+      if (t < pts[0].t - 1.0) {
+        const lockMin = String(Math.floor(pts[0].t / 60)).padStart(2, "0");
+        const lockSec = String(Math.floor(pts[0].t % 60)).padStart(2, "0");
+        setMapVisible(false, `Acquiring GPS fix (starts at ${lockMin}:${lockSec})...`);
+        hudSpeed.textContent = "Acquiring...";
+        hudHeading.textContent = "--";
+        hudCoords.textContent = "Waiting for satellite fix";
+        if (hudSpeedLimit) hudSpeedLimit.textContent = "--";
+        return;
+      }
+      setMapVisible(true);
       let idx = 0;
       for (let i = 0; i < pts.length; i++) {
         if (pts[i].t <= t) idx = i;
@@ -1058,6 +1100,24 @@
       hudSpeed.textContent = `${speed.toFixed(1)} MPH`;
       hudHeading.textContent = `${Math.round(heading)}° ${headingToCardinal(heading)}`;
       hudCoords.textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+
+      if (typeof lookupSpeedLimitAt === "function" && hudSpeedLimit) {
+        const lim = lookupSpeedLimitAt(lat, lon);
+        if (lim) {
+          const activeClip = state.filteredClips[state.currentIndex];
+          const clipEpoch = activeClip ? (activeClip.epoch + t) : NaN;
+          const schoolActive = (typeof isSchoolZoneContext === "function") && isSchoolZoneContext(lim.rawContext || lim.roadName, clipEpoch);
+          const effectiveMph = schoolActive ? Math.min(lim.mph, 25) : lim.mph;
+          const prefix = schoolActive ? "⚠️ SCHOOL ZONE ~" : (lim.isEstimated ? "~" : "");
+          hudSpeedLimit.textContent = `${prefix}${effectiveMph} MPH${lim.roadName ? " (" + lim.roadName + ")" : ""}`;
+          hudSpeedLimit.style.color = schoolActive ? "#b45309" : "#000000";
+          hudSpeed.style.color = (speed > effectiveMph + 5) ? "#dc2626" : "#000000";
+        } else {
+          hudSpeedLimit.textContent = lastLookupStatus || "Locating road...";
+          hudSpeedLimit.style.color = "#475569";
+          hudSpeed.style.color = "#000000";
+        }
+      }
     }
 
     let stripToken = 0;
@@ -2257,8 +2317,9 @@
         ctx.fillRect(dx, dy, dw, dh);
 
         const pts = state.gpsPoints || [];
-        if (pts.length > 0) {
-          const t = videoFront.currentTime || 0;
+        const expT = videoFront.currentTime || 0;
+        if (pts.length > 0 && expT >= pts[0].t - 1.0) {
+          const t = expT;
           let idx = 0;
           for (let i = 0; i < pts.length; i++) {
             if (pts[i].t <= t) idx = i;
