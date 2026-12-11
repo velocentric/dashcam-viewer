@@ -414,7 +414,7 @@
   
   <div class="crop-overlay" id="crop-overlay">
     <div class="crop-banner">
-      <span>Drag across a license plate to track &amp; enhance (90 frames), or click Save Full Top Video</span>
+      <span>Drag across a license plate to track &amp; enhance (up to 300 frames), or click Save Full Top Video</span>
       <button id="btn-full-frame" style="padding:4px 10px; font-size:0.78rem;">Save Full Top Video</button>
       <button id="btn-cancel-crop" class="secondary" style="padding:4px 10px; font-size:0.78rem;">Cancel</button>
     </div>
@@ -1352,8 +1352,8 @@
         return;
       }
 
-      const backFrames = 45;
-      const fwdFrames = 44;
+      const backFrames = 150; // Up to 5.0 seconds backward
+      const fwdFrames = 149;  // Up to 5.0 seconds forward
       const totalPlanned = backFrames + 1 + fwdFrames;
       const stepSec = 1 / 30;
       const scaleUp = 4;
@@ -1662,7 +1662,7 @@
         item.quality = Math.pow(item.score, 3) * normSharp * alignPenalty;
       }
       collected.sort((a, b) => b.quality - a.quality);
-      const selectedFrames = collected.slice(0, Math.min(8, collected.length));
+      const selectedFrames = collected.slice(0, Math.min(12, collected.length));
 
       // Stack aligned luminance + color channels with sub-pixel shift compensation
       const accumLum = new Float64Array(outW * outH);
@@ -1984,7 +1984,7 @@
           const sw = Math.max(8, (vx1 - vx0) * scaleX);
           const sh = Math.max(8, (vy1 - vy0) * scaleY);
 
-          if (window.confirm("Deep-track & enhance selected plate across up to 90 frames (sub-pixel Lucky Imaging)?\n\nClick OK for Multi-Frame Plate Enhancement, or Cancel for a standard single-frame PNG crop.")) {
+          if (window.confirm("Deep-track & enhance selected plate across all available frames (up to 10s / 300 frames)?\n\nClick OK for Multi-Frame Plate Enhancement, or Cancel for a standard single-frame PNG crop.")) {
             enhancePlateMultiFrame(vid, label, sx, sy, sw, sh);
           } else {
             sendVideoPng(vid, label, sx, sy, sw, sh);
