@@ -315,7 +315,6 @@
     <div class="filter-group"><label for="start-dt">Start Date/Time:</label><input type="datetime-local" id="start-dt" step="1" disabled /></div>
     <div class="filter-group"><label for="end-dt">End Date/Time:</label><input type="datetime-local" id="end-dt" step="1" disabled /></div>
     <div class="badge" id="front-count-badge">Front View Files: 0</div>
-    <button id="btn-rotate" class="secondary">Rotate Views Clockwise</button>
     <button id="btn-capture-frame" class="secondary" title="Drag across a license plate for 90-frame enhancement, or click Full Frame for PNG">🔍 Enhance Plate / Capture</button>
     <button id="btn-export-clips" style="background:#7c3aed;" title="Export individual 1080p H.264 clips to Desktop">Export Clips (1080p)</button>
     <button id="btn-export-combined" style="background:#db2777;" title="Merge active range into continuous 1080p H.264 MP4s on Desktop">Export Combined (1080p)</button>
@@ -529,8 +528,6 @@
         applySlotLayout();
       });
     });
-
-    document.getElementById("btn-rotate").addEventListener("click", rotateClockwise);
     function parseDvrFilename(name) {
       const m = name.match(/DVR(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})_(\d+)_([FR])\.MP4$/i);
       if (!m) return null;
@@ -687,6 +684,9 @@
       }
 
       state.mapHasAutoZoomed = false;
+      gpsCache.clear();
+      thumbCache.clear();
+      clearPreloadedBuffers();
       state.allClips = clips;
       dirInput.value = rootLabel;
       const earliest = clips[0].timestamp;
@@ -741,17 +741,111 @@
     let frontBlobUrl = null;
     let rearBlobUrl = null;
 
+    // Caches & Double-Buffered Next-Clip Preloader
+    const gpsCache = new Map();
+    const thumbCache = new Map();
+    const prewarmFront = document.createElement("video");
+    const prewarmRear = document.createElement("video");
+    prewarmFront.muted = true; prewarmFront.playsInline = true; prewarmFront.preload = "auto";
+    prewarmRear.muted = true; prewarmRear.playsInline = true; prewarmRear.preload = "auto";
+
+    let preloadedClipIdx = -1;
+    let preloadedFrontUrl = null;
+    let preloadedRearUrl = null;
+    let preloadTimer = null;
+
+    function clearPreloadedBuffers() {
+      clearTimeout(preloadTimer);
+      prewarmFront.removeAttribute("src"); prewarmFront.load();
+      prewarmRear.removeAttribute("src"); prewarmRear.load();
+      if (preloadedFrontUrl) { URL.revokeObjectURL(preloadedFrontUrl); preloadedFrontUrl = null; }
+      if (preloadedRearUrl) { URL.revokeObjectURL(preloadedRearUrl); preloadedRearUrl = null; }
+      preloadedClipIdx = -1;
+    }
+
+    async function getCachedGpsPoints(clip) {
+      if (!clip) return [];
+      const cacheKey = clip.timestamp;
+      if (gpsCache.has(cacheKey)) return gpsCache.get(cacheKey);
+      const gpsFile = clip.front ? clip.front.file : (clip.rear ? clip.rear.file : null);
+      if (!gpsFile) return [];
+      const pts = await extractBrowserGpsPoints(gpsFile, clip.fnMs);
+      gpsCache.set(cacheKey, pts);
+      return pts;
+    }
+
+    function applyThumbSlots(dataUrls) {
+      const slots = filmstripThumbs.querySelectorAll(".thumb-slot");
+      dataUrls.forEach((url, i) => {
+        if (slots[i] && url) {
+          slots[i].style.backgroundImage = `url(${url})`;
+          slots[i].style.backgroundSize = "cover";
+          slots[i].style.backgroundPosition = "center";
+        }
+      });
+    }
+
+    async function prewarmNextClip(nextIdx, thumbCount) {
+      if (nextIdx < 0 || nextIdx >= state.filteredClips.length) return;
+      const nextClip = state.filteredClips[nextIdx];
+      if (!nextClip) return;
+
+      // 1. Pre-parse GPS track into cache
+      getCachedGpsPoints(nextClip).catch(() => {});
+
+      // 2. Pre-buffer video blob URLs & initial keyframes in hidden <video> elements
+      if (preloadedClipIdx !== nextIdx) {
+        clearPreloadedBuffers();
+        preloadedClipIdx = nextIdx;
+        if (nextClip.front && nextClip.front.file) {
+          preloadedFrontUrl = URL.createObjectURL(nextClip.front.file);
+          prewarmFront.src = preloadedFrontUrl;
+          prewarmFront.load();
+        }
+        if (nextClip.rear && nextClip.rear.file) {
+          preloadedRearUrl = URL.createObjectURL(nextClip.rear.file);
+          prewarmRear.src = preloadedRearUrl;
+          prewarmRear.load();
+        }
+      }
+
+      // 3. Pre-generate filmstrip thumbnails in background if not already cached
+      const tKey = `${nextClip.timestamp}_${thumbCount}`;
+      if (!thumbCache.has(tKey) && preloadedFrontUrl) {
+        await buildThumbnailsForUrl(preloadedFrontUrl, thumbCount, tKey, false);
+      }
+    }
+
     async function loadClip(index, autoplay = true) {
       if (index < 0 || index >= state.filteredClips.length) return;
+      clearTimeout(preloadTimer);
       state.currentIndex = index;
       const clip = state.filteredClips[index];
       document.querySelectorAll(".queue-item").forEach((el, i) => el.classList.toggle("active", i === index));
 
-      if (frontBlobUrl) { URL.revokeObjectURL(frontBlobUrl); frontBlobUrl = null; }
-      if (rearBlobUrl) { URL.revokeObjectURL(rearBlobUrl); rearBlobUrl = null; }
+      // Reuse pre-buffered blob URLs if this clip was already preloaded!
+      let nextFUrl = null;
+      let nextRUrl = null;
+      if (preloadedClipIdx === index) {
+        nextFUrl = preloadedFrontUrl;
+        nextRUrl = preloadedRearUrl;
+        preloadedFrontUrl = null;
+        preloadedRearUrl = null;
+        preloadedClipIdx = -1;
+        prewarmFront.removeAttribute("src"); prewarmFront.load();
+        prewarmRear.removeAttribute("src"); prewarmRear.load();
+      } else {
+        clearPreloadedBuffers();
+        if (clip.front && clip.front.file) nextFUrl = URL.createObjectURL(clip.front.file);
+        if (clip.rear && clip.rear.file) nextRUrl = URL.createObjectURL(clip.rear.file);
+      }
 
-      if (clip.front && clip.front.file) {
-        frontBlobUrl = URL.createObjectURL(clip.front.file);
+      if (frontBlobUrl) URL.revokeObjectURL(frontBlobUrl);
+      if (rearBlobUrl) URL.revokeObjectURL(rearBlobUrl);
+      frontBlobUrl = nextFUrl;
+      rearBlobUrl = nextRUrl;
+
+      if (frontBlobUrl) {
         videoFront.src = frontBlobUrl;
         videoFront.load();
       } else {
@@ -759,8 +853,7 @@
         videoFront.load();
       }
 
-      if (clip.rear && clip.rear.file) {
-        rearBlobUrl = URL.createObjectURL(clip.rear.file);
+      if (rearBlobUrl) {
         videoRear.src = rearBlobUrl;
         videoRear.load();
       } else {
@@ -772,38 +865,47 @@
       updateRunningClock(0);
       videoFront.playbackRate = state.playbackRate;
       videoRear.playbackRate = state.playbackRate;
+
       const initCount = Math.max(6, Math.min(36, Math.round(12 * (parseInt(thumbZoom.value, 10) / 100))));
       state.lastFrameCount = initCount;
       filmstripThumbs.innerHTML = Array.from({ length: initCount }, () => '<div class="thumb-slot"></div>').join("");
+
+      const tKey = `${clip.timestamp}_${initCount}`;
       if (frontBlobUrl) {
         state.activeFrontUrl = frontBlobUrl;
-        generateBrowserFilmstrip(state.activeFrontUrl, initCount);
+        if (thumbCache.has(tKey)) {
+          applyThumbSlots(thumbCache.get(tKey));
+        } else {
+          generateBrowserFilmstrip(state.activeFrontUrl, initCount, tKey);
+        }
       } else {
         state.activeFrontUrl = null;
       }
 
-      const gpsFile = clip.front ? clip.front.file : (clip.rear ? clip.rear.file : null);
       state.gpsPoints = [];
       routePolyline.setLatLngs([]);
 
-      if (gpsFile) {
-        const pts = await extractBrowserGpsPoints(gpsFile, clip.fnMs);
-        state.gpsPoints = pts;
-        if (state.gpsPoints.length > 0) {
-          const latLngs = state.gpsPoints.map((p) => [p.lat, p.lon]);
-          routePolyline.setLatLngs(latLngs);
-          if (!state.mapHasAutoZoomed) {
-            map.fitBounds(routePolyline.getBounds(), { padding: [25, 25], maxZoom: 16 });
-            state.mapHasAutoZoomed = true;
-          }
-          fetchRouteSpeedLimits(state.gpsPoints).then(() => updateGpsAtTime(videoFront.currentTime || 0));
-
-          updateGpsAtTime(0);
-        } else {
-          hudSpeed.textContent = "No GPS"; hudHeading.textContent = "--"; hudCoords.textContent = "No embedded telemetry";
+      const pts = await getCachedGpsPoints(clip);
+      state.gpsPoints = pts;
+      if (state.gpsPoints.length > 0) {
+        const latLngs = state.gpsPoints.map((p) => [p.lat, p.lon]);
+        routePolyline.setLatLngs(latLngs);
+        if (!state.mapHasAutoZoomed) {
+          map.fitBounds(routePolyline.getBounds(), { padding: [25, 25], maxZoom: 16 });
+          state.mapHasAutoZoomed = true;
         }
+        fetchRouteSpeedLimits(state.gpsPoints).then(() => updateGpsAtTime(videoFront.currentTime || 0));
+        updateGpsAtTime(0);
+      } else {
+        hudSpeed.textContent = "No GPS"; hudHeading.textContent = "--"; hudCoords.textContent = "No embedded telemetry";
       }
+
       if (autoplay) playBoth();
+
+      // Schedule background preloading of the next clip after 2.5s so initial playback stays smooth
+      preloadTimer = setTimeout(() => {
+        prewarmNextClip(index + 1, initCount);
+      }, 2500);
     }
 
     function playBoth() {
@@ -948,34 +1050,42 @@
       }
       carMarker.setLatLng([lat, lon]);
       carMarker.setIcon(buildCarIcon(heading));
-      map.panTo([lat, lon], { animate: false });
+      const hudBoxEl = document.querySelector("#box-map .gps-hud");
+      const hudOccupiedW = hudBoxEl ? (hudBoxEl.offsetLeft + hudBoxEl.offsetWidth) : 0;
+      const targetPt = map.project([lat, lon], map.getZoom());
+      const shiftedCenter = map.unproject(targetPt.subtract([hudOccupiedW / 2, 0]), map.getZoom());
+      map.panTo(shiftedCenter, { animate: false });
       hudSpeed.textContent = `${speed.toFixed(1)} MPH`;
       hudHeading.textContent = `${Math.round(heading)}° ${headingToCardinal(heading)}`;
       hudCoords.textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
     }
 
-        let stripToken = 0;
-    async function generateBrowserFilmstrip(videoUrl, count) {
-      const token = ++stripToken;
+    let stripToken = 0;
+    async function buildThumbnailsForUrl(videoUrl, count, cacheKey, paintDom = true, token = null) {
       const tempVid = document.createElement("video");
       tempVid.muted = true;
       tempVid.preload = "auto";
       tempVid.src = videoUrl;
 
       await new Promise((res) => {
-        tempVid.onloadedmetadata = res;
-        tempVid.onerror = res;
+        const t = setTimeout(res, 2000);
+        tempVid.onloadedmetadata = () => { clearTimeout(t); res(); };
+        tempVid.onerror = () => { clearTimeout(t); res(); };
       });
-      if (token !== stripToken || !isFinite(tempVid.duration) || tempVid.duration <= 0) return;
+      if ((token !== null && token !== stripToken) || !isFinite(tempVid.duration) || tempVid.duration <= 0) {
+        tempVid.removeAttribute("src"); tempVid.load();
+        return;
+      }
 
       const canvas = document.createElement("canvas");
       canvas.width = 160;
       canvas.height = 90;
       const ctx = canvas.getContext("2d");
-      const slots = filmstripThumbs.querySelectorAll(".thumb-slot");
+      const slots = paintDom ? filmstripThumbs.querySelectorAll(".thumb-slot") : null;
+      const urls = new Array(count).fill(null);
 
       for (let i = 0; i < count; i++) {
-        if (token !== stripToken) break;
+        if (token !== null && token !== stripToken) break;
         const target = (i + 0.5) * (tempVid.duration / count);
         tempVid.currentTime = target;
         await new Promise((res) => {
@@ -983,16 +1093,31 @@
           tempVid.onseeked = () => { clearTimeout(timer); res(); };
           tempVid.onerror = () => { clearTimeout(timer); res(); };
         });
-        if (token !== stripToken) break;
+        if (token !== null && token !== stripToken) break;
         ctx.drawImage(tempVid, 0, 0, canvas.width, canvas.height);
-        if (slots[i]) {
-          const img = document.createElement("img");
-          img.src = canvas.toDataURL("image/jpeg", 0.85);
-          slots[i].replaceWith(img);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+        urls[i] = dataUrl;
+        if (paintDom && slots && slots[i]) {
+          slots[i].style.backgroundImage = `url(${dataUrl})`;
+          slots[i].style.backgroundSize = "cover";
+          slots[i].style.backgroundPosition = "center";
         }
+      }
+
+      if (urls.some(Boolean) && cacheKey) {
+        thumbCache.set(cacheKey, urls);
       }
       tempVid.removeAttribute("src");
       tempVid.load();
+    }
+
+    async function generateBrowserFilmstrip(videoUrl, count, cacheKey = null) {
+      const token = ++stripToken;
+      if (cacheKey && thumbCache.has(cacheKey)) {
+        applyThumbSlots(thumbCache.get(cacheKey));
+        return;
+      }
+      await buildThumbnailsForUrl(videoUrl, count, cacheKey, true, token);
     }
 
     function seekToTime(targetTime) {
@@ -2148,7 +2273,7 @@
             curLon = p0.lon + (p1.lon - p0.lon) * alpha;
           }
 
-          const cx = dx + dw / 2;
+          const cx = dx + dw / 2 + 70;
           const cy = dy + dh / 2 + 24;
           const centerMercX = lonToMercX(curLon, exportZoom);
           const centerMercY = latToMercY(curLat, exportZoom);
