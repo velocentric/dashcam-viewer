@@ -302,14 +302,12 @@
   <header>
     <div style="display:flex; align-items:baseline; gap:12px; flex-wrap:nowrap; flex:1; min-width:0; margin-right:16px;">
       <h1 style="margin:0; white-space:nowrap;">Kevin's Dashcam Viewer <span style="font-size:0.85rem; font-weight:400; color:#94a3b8;">(made with Google AI)</span></h1>
-      <div id="status-msg" style="font-size:0.85rem; color:#38bdf8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Ready. Select a folder or click Quick Load.</div>
+      <div id="status-msg" style="font-size:0.85rem; color:#38bdf8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Ready. Click Select Videos Folder to load your dashcam clips.</div>
     </div>
     <div class="controls-row">
       <input type="file" id="webkit-dir-input" webkitdirectory directory multiple style="display:none;" />
-      <input type="text" id="dir-input" value="" placeholder="Click Select SD Card Folder (cardv)..." readonly style="cursor:pointer;" />
-      <button id="btn-scan">Select SD Folder...</button>
-      <button id="btn-dev" class="secondary">Quick Load (cardv)</button>
-      <button id="btn-browse" class="secondary">Browse Folder...</button>
+      <input type="text" id="dir-input" value="" placeholder="No folder selected..." readonly style="cursor:pointer;" title="Click to select your dashcam videos folder" />
+      <button id="btn-select-folder" title="Choose your dashcam videos folder (e.g., cardv)">📂 Select Videos Folder...</button>
       <button id="btn-exit" style="background:#dc2626; color:#fff;" title="Clear loaded files and close viewer">Exit</button>
     </div>
   </header>
@@ -1143,9 +1141,7 @@
     const webkitDirInput = document.getElementById("webkit-dir-input");
     webkitDirInput.addEventListener("change", (e) => loadFilesFromFileList(e.target.files));
     dirInput.addEventListener("click", () => webkitDirInput.click());
-    document.getElementById("btn-scan").addEventListener("click", () => webkitDirInput.click());
-    document.getElementById("btn-dev").addEventListener("click", () => webkitDirInput.click());
-    document.getElementById("btn-browse").addEventListener("click", () => webkitDirInput.click());
+    document.getElementById("btn-select-folder").addEventListener("click", () => webkitDirInput.click());
 
     document.getElementById("btn-exit").addEventListener("click", () => {
       if (!window.confirm("Clear loaded dashcam files from memory and close viewer?")) return;
